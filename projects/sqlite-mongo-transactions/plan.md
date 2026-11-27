@@ -5,7 +5,9 @@
 Deliver user-facing transactions for SQLite and MongoDB in two milestones:
 
 1. **SQLite facade parity** — a small, low-risk slice that adds `db.transaction(...)` to `sqlite(...)` by reusing the existing SQL runtime transaction helper.
-2. **MongoDB session transactions** — a larger slice that adds session-backed transaction execution to the Mongo driver/runtime and exposes it as `db.transaction(...)` on the Mongo facade.
+2. **MongoDB session transactions** — a larger slice that adds session-backed transaction execution to the Mongo driver/runtime and exposes it as `db.transaction(fn, options?)` on the Mongo facade.
+
+The Mongo user experience is **agreed** (see the Decisions section of the spec). It was reviewed docs-first in prisma-web#2, with the prototype in prisma-orm#1. Implementation follows those docs, so the docs are the acceptance reference for Milestones 2–6.
 
 The public API should feel consistent across Postgres, SQLite, and MongoDB, but the implementation should remain family-specific. Do not introduce a cross-family transaction abstraction in this project unless implementation pressure proves it necessary.
 
@@ -15,11 +17,13 @@ The public API should feel consistent across Postgres, SQLite, and MongoDB, but 
 
 ### Milestone 1 — SQLite facade parity
 
+**Status.** Already on `main`, including options and nested transactions added later (see the spec's status update). Remaining work is to verify the SQLite acceptance criteria at close-out.
+
 **Purpose.** Make SQLite match the existing Postgres facade transaction API with minimal architectural work.
 
 **Scope.**
 
-- `packages/3-extensions/sqlite/src/runtime/sqlite.ts`
+- `packages/3-targets/sqlite/9-facade/src/runtime/sqlite.ts`
   - Import `TransactionContext` and `withTransaction` from `@internal/sql-runtime`.
   - Add `SqliteTransactionContext<TContract>` extending `TransactionContext`.
   - Add `transaction<R>(...)` to `SqliteClient<TContract>`.
@@ -59,19 +63,19 @@ The public API should feel consistent across Postgres, SQLite, and MongoDB, but 
 
 **Scope.**
 
-- Decide the low-level Mongo transaction primitive:
-  - `beginTransaction()` returning an explicit transaction/queryable scope; or
-  - callback-based `withTransaction(...)` around `ClientSession.withTransaction(...)`.
+- Low-level primitive is decided (D1): callback-based `withTransaction(...)` around `ClientSession.withTransaction(...)`.
 - Decide how `MongoDriverImpl` gets a `MongoClient` for session creation for both URL-owned and caller-supplied client bindings.
 - Decide the transaction-scope interface names and export location.
-- Decide whether transaction options are deferred completely or represented by an internal-only options bag.
+- Define `MongoTransactionOptions` (`readConcern`, `writeConcern`, `readPreference`, `maxCommitTimeMS`, `timeoutMS`, `retry`) and how the runtime forwards it to the driver.
+- Settle the open question on `retry: false` and unknown commit results.
+- Settle open question 3: whether Mongo options line up with the SQL facades' `isolationLevel` / `timeout` (`docs/reference/transaction-options.md`).
 - Add failing type/unit tests for the selected interface before implementation.
 
 **Tests first.**
 
 - Driver/interface tests proving a transaction-capable scope can execute every supported wire command with a session.
 - Runtime type tests proving the transaction scope preserves `execute<Row>(...)` row typing.
-- Facade type tests proving `MongoClient.transaction(...)`, `tx.orm`, `tx.query`, and absence of nested `tx.transaction`.
+- Facade type tests proving `MongoClient.transaction(fn, options?)`, `tx.orm`, `tx.query(plan)` / `tx.execute(plan)` running plans built with `db.query`, and absence of nested `tx.transaction`.
 
 **Done when.** The Mongo transaction API shape is explicit in tests and the plan has enough detail to implement without revisiting the core design.
 
@@ -83,11 +87,13 @@ The public API should feel consistent across Postgres, SQLite, and MongoDB, but 
 
 - `packages/2-mongo-family/6-transport/mongo-lowering/src/driver-types.ts`
   - Extend or supplement `MongoDriver` with transaction/session-capable execution types.
-- `packages/3-mongo-target/3-mongo-driver/src/mongo-driver.ts`
+- `packages/3-targets/mongo/3-driver/src/mongo-driver.ts`
   - Store or derive the `MongoClient` needed for `startSession()`.
-  - Create a transaction scope backed by `ClientSession`.
+  - Create a transaction scope backed by `ClientSession.withTransaction()`.
   - Pass `{ session }` into every supported collection operation when scoped.
   - End sessions on commit/abort/final cleanup.
+  - Forward transaction options; honor `retry: false`.
+  - Throw `DRIVER.TRANSACTIONS_UNSUPPORTED` on a standalone server, keeping MongoDB's error on `cause`.
   - Preserve normal non-transaction execution behavior.
 
 **Tests first.**
@@ -103,6 +109,7 @@ The public API should feel consistent across Postgres, SQLite, and MongoDB, but 
   - session ends on abort;
   - session ends when callback throws;
   - normal execution does not allocate a session.
+- Behavior tests against a real replica set: transient error re-runs the callback; `retry: false` runs it once; duplicate key aborts and reaches the caller; standalone server gives `DRIVER.TRANSACTIONS_UNSUPPORTED`.
 
 **Done when.** Mongo driver transaction scope is independently tested and normal driver tests still pass.
 
@@ -139,20 +146,20 @@ The public API should feel consistent across Postgres, SQLite, and MongoDB, but 
 
 **Scope.**
 
-- `packages/3-extensions/mongo/src/runtime/mongo.ts`
+- `packages/3-targets/mongo/9-facade/src/runtime/mongo.ts`
   - Add `MongoTransactionContext<TContract>`.
-  - Add `transaction<R>(...)` to `MongoClient<TContract>`.
+  - Add `transaction<R>(fn, options?)` to `MongoClient<TContract>`.
   - Lazily create/reuse the runtime via the existing `getRuntime()` path.
   - Build transaction-scoped `tx.orm` with an executor routed through the transaction scope.
-  - Expose `tx.query` for plan construction.
-  - Expose low-level transaction-scoped `tx.execute(...)`.
+  - Expose `tx.query(plan)`, `tx.queryRows(plan)` and `tx.execute(plan)` to **run** plans built with `db.query` / `db.raw` (D3). `tx` does not build plans.
 
 **Tests first.**
 
 - Facade type tests:
   - return type inference;
   - `tx.orm` type equals `db.orm`;
-  - `tx.query` type equals `db.query`;
+  - `tx.query(plan)` row typing matches the plan built with `db.query`;
+  - `options` argument accepts `MongoTransactionOptions`;
   - no nested `tx.transaction`.
 - Facade unit tests:
   - `transaction()` lazily creates runtime;
@@ -173,6 +180,8 @@ The public API should feel consistent across Postgres, SQLite, and MongoDB, but 
 
 **Scope.**
 
+- Update `docs/reference/transaction-options.md` to cover Mongo, and the ADR 326 line that says MongoDB "has no transactions" (Mongo has no nested `transaction()`, D9).
+- Reconcile the prisma-web docs (prisma-web#2) with what shipped: remove the `<Added>` / `<Removed>` review highlights and fill in the `<VERSION>` placeholders. The docs were written first and are the agreed reference; change them only where the implementation deliberately differs.
 - Update target/facade READMEs if they already document runtime usage:
   - SQLite facade transaction example.
   - Mongo facade transaction example and replica-set requirement.
@@ -186,7 +195,7 @@ The public API should feel consistent across Postgres, SQLite, and MongoDB, but 
 
 | Acceptance area | Test type | Milestone | Notes |
 |---|---|---:|---|
-| SQLite `db.transaction(...)` type surface | Type | 1 | Mirror `packages/3-extensions/postgres/test/transaction.types.test-d.ts` |
+| SQLite `db.transaction(...)` type surface | Type | 1 | Mirror `packages/3-targets/postgres/9-facade/test/transaction.types.test-d.ts` |
 | SQLite commit/rollback | E2E / facade | 1 | Can reuse existing SQL runtime behavior through facade |
 | SQLite ORM transaction scope | E2E | 1 | Proves `tx.orm` routes through `txCtx.execute` |
 | SQLite escaped result invalidation | E2E | 1 | Mirrors existing SQL transaction e2e |
@@ -194,11 +203,12 @@ The public API should feel consistent across Postgres, SQLite, and MongoDB, but 
 | Mongo session forwarding | Unit | 3 | Every wire command passes `{ session }` in transaction scope |
 | Mongo session lifecycle | Unit | 3 | Session ended on success/failure; normal execution unchanged |
 | Mongo runtime transaction scope | Unit | 4 | Middleware scope, planExecutionId, abort, invalidation |
-| Mongo facade type surface | Type | 5 | `tx.orm`, `tx.query`, return type, no nested transaction |
+| Mongo facade type surface | Type | 5 | `tx.orm`, `tx.query(plan)` / `tx.execute(plan)`, `options`, return type, no nested transaction |
+| Mongo retries and `retry: false` | Integration | 3 | Real replica set: transient error re-runs callback; `retry: false` runs once |
 | Mongo commit/rollback behavior | E2E | 5 | Must use `MongoMemoryReplSet` |
 | Mongo read-your-own-write | E2E | 5 | Transaction scope uses one session consistently |
-| Mongo unsupported topology is not silent | Integration/unit | 5 | Exact error normalization can remain minimal first slice |
-| Docs | Manual / doc review | 6 | Include replica-set requirement for Mongo |
+| Mongo standalone server error | Integration/unit | 3 | `DRIVER.TRANSACTIONS_UNSUPPORTED` with MongoDB's error on `cause` |
+| Docs | Manual / doc review | 6 | Match prisma-web#2; include replica-set requirement for Mongo |
 
 ## Risks and Mitigations
 
@@ -216,7 +226,7 @@ The public API should feel consistent across Postgres, SQLite, and MongoDB, but 
 
 ### Risk: Standalone Mongo topology fails late or unclearly
 
-**Mitigation.** Do not silently fallback. Add coverage that unsupported topology errors surface during transaction start/commit and document the replica-set requirement.
+**Mitigation.** Do not silently fall back. Map MongoDB's standalone-server error (code 20) to `DRIVER.TRANSACTIONS_UNSUPPORTED`, keep the original on `cause`, cover it in tests, and document the replica-set requirement.
 
 ### Risk: Transaction support accidentally changes Mongo migration semantics
 
@@ -224,7 +234,7 @@ The public API should feel consistent across Postgres, SQLite, and MongoDB, but 
 
 ## Suggested PR sequence
 
-1. **PR 1: SQLite facade transaction parity**
+1. **PR 1: SQLite facade transaction parity** (already on `main`)
    - Small, self-contained, low-risk.
    - Gives users immediate parity with Postgres for SQL targets.
 
