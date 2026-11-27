@@ -28,6 +28,7 @@ beforeEach(() => {
       yield* documents as Row[];
     },
     run: vi.fn(),
+    transaction: vi.fn(),
     close: async () => undefined,
   }));
 });
